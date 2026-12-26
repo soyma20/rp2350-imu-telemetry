@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "author": "RP2350 IMU Telemetry & Horizon Node",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-pi-pico-2",
+      "id": "pico",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "board-ssd1306",
+      "id": "oled",
+      "top": 10,
+      "left": 220,
+      "attrs": { "i2cAddress": "0x3c" }
+    },
+    {
+      "type": "wokwi-mpu6050",
+      "id": "imu",
+      "top": 190,
+      "left": 220,
+      "attrs": {}
+    }
+  ],
+  "connections": [
+    [ "pico:GP0", "$serialMonitor:RX", "orange", [] ],
+    [ "pico:GP1", "$serialMonitor:TX", "yellow", [] ],
+    [ "pico:3V3", "oled:VCC", "red", [ "h60", "v-90", "h110" ] ],
+    [ "pico:GND.4", "oled:GND", "black", [ "h30", "v-200", "h130" ] ],
+    [ "pico:GP4", "oled:SDA", "green", [ "h45", "v-110", "h145" ] ],
+    [ "pico:GP5", "oled:SCL", "blue", [ "h50", "v-120", "h130" ] ],
+    [ "pico:3V3", "imu:VCC", "red", [ "h60", "v130", "h140" ] ],
+    [ "pico:GND.4", "imu:GND", "black", [ "h30", "v20", "h160" ] ],
+    [ "pico:GP4", "imu:SDA", "green", [ "h45", "v110", "h135" ] ],
+    [ "pico:GP5", "imu:SCL", "blue", [ "h50", "v100", "h140" ] ]
+  ],
+  "serialMonitor": {
+    "display": "always",
+    "newline": "lf"
+  }
+}

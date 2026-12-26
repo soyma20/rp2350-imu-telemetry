@@ -1,0 +1,477 @@
+#include "FreeRTOS.h"
+#include "queue.h"
+#include "semphr.h"
+#include "task.h"
+
+#include "hardware/gpio.h"
+#include "hardware/i2c.h"
+#include "hardware/sync.h"
+#include "hardware/uart.h"
+#include "pico/stdlib.h"
+
+#include "complementary_filter.hpp"
+#include "health_fsm.hpp"
+#include "horizon_renderer.hpp"
+#include "i2c_bus.hpp"
+#include "imu_types.hpp"
+#include "mpu6050.hpp"
+#include "ssd1306.hpp"
+#include "telemetry_protocol.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+
+// --- Pinout & Timing Constants (per SPEC.md) ---
+constexpr uint     kTelemTxPin        = 8U;       // GP8 (Pin 11) UART1 TX
+constexpr uint     kTelemRxPin        = 9U;       // GP9 (Pin 12) UART1 RX (pull-up)
+constexpr uint     kStdioRxPin        = 1U;       // GP1 (Pin 2)  UART0 RX (pull-up)
+constexpr uint32_t kTelemBaud         = 115200U;
+constexpr uint32_t kUartTxTimeoutUs   = 3000U;
+
+constexpr uint32_t kImuPeriodMs       = 10U;      // 100 Hz
+constexpr uint32_t kTelemPeriodMs     = 20U;      // 50 Hz
+constexpr uint32_t kOledPeriodMs      = 50U;      // 20 Hz
+constexpr uint32_t kDiagPeriodMs      = 1000U;    // 1 Hz
+constexpr uint32_t kOledRetryBackoffMs = 1000U;
+
+constexpr TickType_t kImuMutexTimeout  = pdMS_TO_TICKS(7U);
+constexpr TickType_t kOledMutexTimeout = pdMS_TO_TICKS(15U);
+
+// Rate-Monotonic Priorities (higher rate = higher priority)
+constexpr UBaseType_t kImuPrio   = 4U;
+constexpr UBaseType_t kTelemPrio = 3U;
+constexpr UBaseType_t kOledPrio  = 2U;
+constexpr UBaseType_t kDiagPrio  = 1U;
+
+// Static Task Stacks
+constexpr uint32_t kImuStackWords   = 512U;
+constexpr uint32_t kTelemStackWords = 512U;
+constexpr uint32_t kOledStackWords  = 768U;
+constexpr uint32_t kDiagStackWords  = 512U;
+
+StackType_t  g_imu_stack[kImuStackWords];
+StaticTask_t g_imu_tcb;
+TaskHandle_t g_imu_handle = nullptr;
+
+StackType_t  g_telem_stack[kTelemStackWords];
+StaticTask_t g_telem_tcb;
+TaskHandle_t g_telem_handle = nullptr;
+
+StackType_t  g_oled_stack[kOledStackWords];
+StaticTask_t g_oled_tcb;
+TaskHandle_t g_oled_handle = nullptr;
+
+StackType_t  g_diag_stack[kDiagStackWords];
+StaticTask_t g_diag_tcb;
+TaskHandle_t g_diag_handle = nullptr;
+
+// Static I2C0 Mutex
+StaticSemaphore_t g_i2c_mutex_buf;
+SemaphoreHandle_t g_i2c_mutex = nullptr;
+
+// Static 1-Slot Mailbox for Latest AttitudeSample
+StaticQueue_t g_mailbox_struct;
+uint8_t       g_mailbox_storage[sizeof(imu::AttitudeSample)];
+QueueHandle_t g_attitude_mailbox = nullptr;
+
+// Static OLED buffers in .bss (NEVER on task stack)
+imu::HorizonFramebuffer g_oled_fb;
+uint8_t                 g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
+
+// Race-free atomic diagnostic counters (single-writer each)
+std::atomic<uint16_t> g_oled_i2c_errors{0U};
+std::atomic<uint16_t> g_i2c_mutex_timeouts{0U};
+std::atomic<uint16_t> g_imu_deadline_misses{0U};
+std::atomic<uint32_t> g_telem_frames_sent{0U};
+
+inline void sat_inc(std::atomic<uint16_t> &counter) noexcept {
+    const uint16_t cur = counter.load(std::memory_order_relaxed);
+    if (cur < UINT16_MAX) {
+        counter.store(static_cast<uint16_t>(cur + 1U), std::memory_order_relaxed);
+    }
+}
+
+inline void single_writer_inc(std::atomic<uint32_t> &counter) noexcept {
+    // Single-writer atomic load+store avoids LDREX/STREX (which hangs Wokwi RP2350 emulator)
+    const uint32_t cur = counter.load(std::memory_order_relaxed);
+    counter.store(cur + 1U, std::memory_order_relaxed);
+}
+
+inline uint32_t now_ms() noexcept {
+    return to_ms_since_boot(get_absolute_time());
+}
+
+#ifdef WOKWI_SIM
+// Wokwi RP2350 emulator workaround: Cortex-M33 extended FPU exception unstacking
+// (EXC_RETURN = 0xFFFFFFED) corrupts PC on PendSV task switch. Disable automatic
+// FPU state preservation (FPCCR.ASPEN/LSPEN = 0) and guard short FPU math blocks
+// with vTaskSuspendAll() so tasks never preempt each other mid-FPU computation.
+// Real Pico 2 hardware builds (imu_telemetry.uf2) do NOT define WOKWI_SIM and use
+// full hardware FPU context switching (configENABLE_FPU = 1).
+inline void wokwi_disable_fpu_auto_stacking() noexcept {
+    *reinterpret_cast<volatile uint32_t *>(0xE000EF34UL) = 0U;  // FPCCR: ASPEN=0, LSPEN=0
+    uint32_t ctrl = 0U;
+    __asm volatile("mrs %0, control" : "=r"(ctrl));
+    ctrl &= ~(1UL << 2U);  // Clear CONTROL.FPCA
+    __asm volatile("msr control, %0\nisb" : : "r"(ctrl));
+}
+
+class WokwiFpuGuard {
+public:
+    WokwiFpuGuard() noexcept { vTaskSuspendAll(); }
+    ~WokwiFpuGuard() noexcept { (void)xTaskResumeAll(); }
+    WokwiFpuGuard(const WokwiFpuGuard &)            = delete;
+    WokwiFpuGuard &operator=(const WokwiFpuGuard &) = delete;
+};
+#else
+inline void wokwi_disable_fpu_auto_stacking() noexcept {}
+
+class WokwiFpuGuard {
+public:
+    WokwiFpuGuard() noexcept {}
+    ~WokwiFpuGuard() noexcept {}
+};
+#endif
+
+bool uart_write_timeout(uart_inst_t *uart, const uint8_t *data, size_t len, uint32_t timeout_us) noexcept {
+    const uint32_t start_us = time_us_32();
+    for (size_t i = 0U; i < len; ++i) {
+        while (!uart_is_writable(uart)) {
+            if (static_cast<uint32_t>(time_us_32() - start_us) >= timeout_us) {
+                return false;
+            }
+        }
+        uart_putc_raw(uart, static_cast<char>(data[i]));
+    }
+    return true;
+}
+
+const char *state_name(imu::SystemState s) noexcept {
+    switch (s) {
+        case imu::SystemState::Init:     return "INIT";
+        case imu::SystemState::Ok:       return "OK";
+        case imu::SystemState::Degraded: return "DEG";
+        case imu::SystemState::Fault:    return "FAULT";
+    }
+    return "?";
+}
+
+// ============================================================================
+// Task 1: imu_task (100 Hz, Prio 4) — MPU-6050 + ComplementaryFilter + FSM
+// ============================================================================
+void imu_task(void *) {
+    wokwi_disable_fpu_auto_stacking();
+    imu::ComplementaryFilter filter;
+    imu::HealthFsm           fsm;
+    uint32_t                 seq = 0U;
+    imu::AttitudeSample      latest{};
+    latest.state = imu::SystemState::Init;
+
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        const uint32_t t_ms = now_ms();
+
+        if (fsm.should_attempt_recovery(t_ms)) {
+            fsm.mark_recovery_attempt(t_ms);
+            fw::I2cLockGuard lock(g_i2c_mutex, kImuMutexTimeout);
+            if (lock.is_locked()) {
+                if (fsm.state() == imu::SystemState::Fault) {
+                    fw::i2c_bus_init(i2c0);
+                }
+                if (fw::mpu6050_init(i2c0)) {
+                    imu::RawImuSample raw{};
+                    if (fw::mpu6050_read_raw(i2c0, raw)) {
+                        WokwiFpuGuard fpu_guard;
+                        if (fsm.on_read_ok()) {
+                            filter.reset();
+                        }
+                        filter.update(raw);
+                    } else {
+                        fsm.on_read_error(t_ms);
+                    }
+                } else {
+                    fsm.on_read_error(t_ms);
+                }
+            } else {
+                sat_inc(g_i2c_mutex_timeouts);
+            }
+        } else if ((fsm.state() == imu::SystemState::Ok) ||
+                   (fsm.state() == imu::SystemState::Degraded)) {
+            fw::I2cLockGuard lock(g_i2c_mutex, kImuMutexTimeout);
+            if (lock.is_locked()) {
+                imu::RawImuSample raw{};
+                if (fw::mpu6050_read_raw(i2c0, raw)) {
+                    WokwiFpuGuard fpu_guard;
+                    if (fsm.on_read_ok()) {
+                        filter.reset();
+                    }
+                    filter.update(raw);
+                } else {
+                    fsm.on_read_error(t_ms);
+                }
+            } else {
+                // Bus contention is tracked separately; do NOT fault MPU-6050 for OLED stall
+                sat_inc(g_i2c_mutex_timeouts);
+            }
+        }
+
+        ++seq;
+        latest.pitch_deg      = filter.pitch_deg();
+        latest.roll_deg       = filter.roll_deg();
+        latest.timestamp_ms   = t_ms;
+        latest.seq            = seq;
+        latest.imu_i2c_errors = fsm.total_errors();
+        latest.state          = fsm.state();
+
+        xQueueOverwrite(g_attitude_mailbox, &latest);
+
+        if (xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kImuPeriodMs)) == pdFALSE) {
+            sat_inc(g_imu_deadline_misses);
+            last_wake = xTaskGetTickCount();
+        }
+    }
+}
+
+// ============================================================================
+// Task 2: telem_task (50 Hz, Prio 3) — 20-byte CRC-16 frame over UART1
+// ============================================================================
+void telem_task(void *) {
+    std::array<uint8_t, imu::kFrameSize> wire{};
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        imu::AttitudeSample sample{};
+        if (xQueuePeek(g_attitude_mailbox, &sample, 0U) == pdTRUE) {
+            if (imu::is_sample_stale(now_ms(), sample.timestamp_ms)) {
+                sample.state = imu::SystemState::Fault;
+            }
+            {
+                WokwiFpuGuard fpu_guard;
+                imu::encode_frame(sample, wire);
+            }
+            if (uart_write_timeout(uart1, wire.data(), wire.size(), kUartTxTimeoutUs)) {
+                single_writer_inc(g_telem_frames_sent);
+            }
+        }
+
+        if (xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kTelemPeriodMs)) == pdFALSE) {
+            last_wake = xTaskGetTickCount();
+        }
+    }
+}
+
+// ============================================================================
+// Task 3: oled_task (20 Hz, Prio 2) — Horizon render + per-page I2C flush
+// ============================================================================
+void oled_task(void *) {
+    bool     oled_ready     = false;
+    uint32_t last_oled_init = 0U;
+    bool     attempted_init = false;
+
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        const uint32_t t_ms = now_ms();
+
+        if (!oled_ready) {
+            const bool due = !attempted_init ||
+                             (static_cast<uint32_t>(t_ms - last_oled_init) >= kOledRetryBackoffMs);
+            if (due) {
+                attempted_init = true;
+                last_oled_init = t_ms;
+                fw::I2cLockGuard lock(g_i2c_mutex, kOledMutexTimeout);
+                if (lock.is_locked()) {
+                    oled_ready = fw::ssd1306_init(i2c0);
+                    if (!oled_ready) {
+                        sat_inc(g_oled_i2c_errors);
+                    }
+                } else {
+                    sat_inc(g_i2c_mutex_timeouts);
+                }
+            }
+        }
+
+        if (oled_ready) {
+            imu::AttitudeSample sample{};
+            if (xQueuePeek(g_attitude_mailbox, &sample, 0U) == pdTRUE) {
+                if (imu::is_sample_stale(t_ms, sample.timestamp_ms)) {
+                    sample.state = imu::SystemState::Fault;
+                }
+
+                // Pure CPU render into static .bss framebuffer OUTSIDE I2C mutex!
+                {
+                    WokwiFpuGuard fpu_guard;
+                    imu::render_horizon(g_oled_fb, sample);
+                }
+
+                // Strict per-page lock/unlock (~3.2 ms/page) so imu_task (10 ms) is never starved
+                for (size_t page = 0U; page < imu::kOledPages; ++page) {
+                    fw::I2cLockGuard lock(g_i2c_mutex, kOledMutexTimeout);
+                    if (!lock.is_locked()) {
+                        sat_inc(g_i2c_mutex_timeouts);
+                        break;
+                    }
+                    if (!fw::ssd1306_flush_page(i2c0, g_oled_fb, page, g_oled_page_buf)) {
+                        sat_inc(g_oled_i2c_errors);
+                        oled_ready     = false;
+                        last_oled_init = t_ms;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kOledPeriodMs)) == pdFALSE) {
+            last_wake = xTaskGetTickCount();
+        }
+    }
+}
+
+// ============================================================================
+// Task 4: diag_task (1 Hz, Prio 1) — Integer-only stdio telemetry (ZERO %f!)
+// ============================================================================
+void diag_task(void *) {
+    bool led_on = false;
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        led_on = !led_on;
+        gpio_put(PICO_DEFAULT_LED_PIN, led_on);
+
+        imu::AttitudeSample s{};
+        if (xQueuePeek(g_attitude_mailbox, &s, 0U) == pdTRUE) {
+            int16_t p_cdeg = 0;
+            int16_t r_cdeg = 0;
+            {
+                WokwiFpuGuard fpu_guard;
+                p_cdeg = imu::float_deg_to_cdeg(s.pitch_deg, -9000, 9000);
+                r_cdeg = imu::float_deg_to_cdeg(s.roll_deg, -18000, 18000);
+            }
+
+            const char *p_sign = (p_cdeg < 0) ? "-" : "+";
+            const char *r_sign = (r_cdeg < 0) ? "-" : "+";
+            const int   p_abs  = (p_cdeg < 0) ? -static_cast<int>(p_cdeg) : static_cast<int>(p_cdeg);
+            const int   r_abs  = (r_cdeg < 0) ? -static_cast<int>(r_cdeg) : static_cast<int>(r_cdeg);
+
+            const unsigned long hw_imu   = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_imu_handle));
+            const unsigned long hw_telem = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_telem_handle));
+            const unsigned long hw_oled  = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_oled_handle));
+            const unsigned long hw_diag  = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_diag_handle));
+
+            std::printf(
+                "[%s] P=%s%d.%02d R=%s%d.%02d | seq=%lu tx=%lu | err(imu=%u oled=%u mtx=%u miss=%u) | stk(w):%lu/%lu/%lu/%lu\n",
+                state_name(s.state),
+                p_sign, p_abs / 100, p_abs % 100,
+                r_sign, r_abs / 100, r_abs % 100,
+                static_cast<unsigned long>(s.seq),
+                static_cast<unsigned long>(g_telem_frames_sent.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(s.imu_i2c_errors),
+                static_cast<unsigned>(g_oled_i2c_errors.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_i2c_mutex_timeouts.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_imu_deadline_misses.load(std::memory_order_relaxed)),
+                hw_imu, hw_telem, hw_oled, hw_diag);
+        }
+
+        if (xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kDiagPeriodMs)) == pdFALSE) {
+            last_wake = xTaskGetTickCount();
+        }
+    }
+}
+
+}  // namespace
+
+// ============================================================================
+// FreeRTOS Static Allocation & Stack Overflow Hooks
+// ============================================================================
+extern "C" {
+
+void vApplicationGetIdleTaskMemory(StaticTask_t **tcb_buf,
+                                   StackType_t **stack_buf,
+                                   configSTACK_DEPTH_TYPE *stack_size) {
+    static StaticTask_t idle_tcb;
+    static StackType_t  idle_stack[configMINIMAL_STACK_SIZE];
+    *tcb_buf    = &idle_tcb;
+    *stack_buf  = idle_stack;
+    *stack_size = configMINIMAL_STACK_SIZE;
+}
+
+void vApplicationGetTimerTaskMemory(StaticTask_t **tcb_buf,
+                                    StackType_t **stack_buf,
+                                    configSTACK_DEPTH_TYPE *stack_size) {
+    static StaticTask_t timer_tcb;
+    static StackType_t  timer_stack[configTIMER_TASK_STACK_DEPTH];
+    *tcb_buf    = &timer_tcb;
+    *stack_buf  = timer_stack;
+    *stack_size = configTIMER_TASK_STACK_DEPTH;
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t, char *) {
+    // Safe halt: disable IRQs and fast-blink LED via direct GPIO (ZERO printf!)
+    save_and_disable_interrupts();
+    for (;;) {
+        gpio_put(PICO_DEFAULT_LED_PIN, true);
+        busy_wait_us_32(80000U);
+        gpio_put(PICO_DEFAULT_LED_PIN, false);
+        busy_wait_us_32(80000U);
+    }
+}
+
+}  // extern "C"
+
+int main() {
+    stdio_init_all();
+    gpio_pull_up(kStdioRxPin);  // Prevent floating UART0 RX
+
+    gpio_init(PICO_DEFAULT_LED_PIN);
+    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
+    gpio_put(PICO_DEFAULT_LED_PIN, false);
+
+    // Initialize shared I2C0 (includes 9-clock recovery)
+    fw::i2c_bus_init(i2c0);
+
+    // Initialize UART1 for 50 Hz binary telemetry
+    uart_init(uart1, kTelemBaud);
+    gpio_set_function(kTelemTxPin, GPIO_FUNC_UART);
+    gpio_set_function(kTelemRxPin, GPIO_FUNC_UART);
+    gpio_pull_up(kTelemRxPin);  // UART idle = HIGH, prevent floating input
+    uart_set_format(uart1, 8U, 1U, UART_PARITY_NONE);
+
+    // Create static RTOS sync primitives
+    g_i2c_mutex = xSemaphoreCreateMutexStatic(&g_i2c_mutex_buf);
+    configASSERT(g_i2c_mutex != nullptr);
+
+    g_attitude_mailbox = xQueueCreateStatic(
+        1U, sizeof(imu::AttitudeSample), g_mailbox_storage, &g_mailbox_struct);
+    configASSERT(g_attitude_mailbox != nullptr);
+
+    // Seed mailbox before scheduler starts so xQueuePeek never fails
+    imu::AttitudeSample init_sample{};
+    init_sample.state        = imu::SystemState::Init;
+    init_sample.timestamp_ms = now_ms();
+    xQueueOverwrite(g_attitude_mailbox, &init_sample);
+
+    // Create 4 static FreeRTOS tasks (strict Rate-Monotonic priorities)
+    g_imu_handle = xTaskCreateStatic(
+        imu_task, "imu", kImuStackWords, nullptr, kImuPrio, g_imu_stack, &g_imu_tcb);
+    g_telem_handle = xTaskCreateStatic(
+        telem_task, "telem", kTelemStackWords, nullptr, kTelemPrio, g_telem_stack, &g_telem_tcb);
+    g_oled_handle = xTaskCreateStatic(
+        oled_task, "oled", kOledStackWords, nullptr, kOledPrio, g_oled_stack, &g_oled_tcb);
+    g_diag_handle = xTaskCreateStatic(
+        diag_task, "diag", kDiagStackWords, nullptr, kDiagPrio, g_diag_stack, &g_diag_tcb);
+
+    configASSERT(g_imu_handle != nullptr);
+    configASSERT(g_telem_handle != nullptr);
+    configASSERT(g_oled_handle != nullptr);
+    configASSERT(g_diag_handle != nullptr);
+
+    std::printf("=== RP2350 IMU Telemetry & Horizon Node (FreeRTOS Static) ===\n");
+    vTaskStartScheduler();
+
+    for (;;) {}
+}
