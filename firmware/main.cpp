@@ -79,7 +79,8 @@ StaticQueue_t g_mailbox_struct;
 uint8_t       g_mailbox_storage[sizeof(imu::AttitudeSample)];
 QueueHandle_t g_attitude_mailbox = nullptr;
 
-// Static OLED buffers in .bss (NEVER on task stack)
+// Static OLED & Filter state in .bss (NEVER on task stack or cached in FPU regs across yields)
+imu::ComplementaryFilter              g_imu_filter;
 imu::HorizonFramebuffer               g_oled_fb;
 std::array<uint8_t, imu::kOledFbSize> g_oled_prev_raw{};
 uint8_t                               g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
@@ -162,15 +163,47 @@ const char *state_name(imu::SystemState s) noexcept {
     return "?";
 }
 
+// Isolated noinline FPU helpers: ensures task main loops keep ZERO live FPU registers
+// across FreeRTOS blocking/yield calls (critical for WOKWI_SIM where FPCCR=0).
+[[gnu::noinline]] void imu_filter_step(const imu::RawImuSample &raw,
+                                       bool reset_first,
+                                       imu::AttitudeSample &out) noexcept {
+    WokwiFpuGuard fpu_guard;
+    if (reset_first) {
+        g_imu_filter.reset();
+    }
+    g_imu_filter.update(raw);
+    out.pitch_deg = g_imu_filter.pitch_deg();
+    out.roll_deg  = g_imu_filter.roll_deg();
+}
+
+[[gnu::noinline]] void telem_encode_step(const imu::AttitudeSample &sample,
+                                         std::array<uint8_t, imu::kFrameSize> &wire) noexcept {
+    WokwiFpuGuard fpu_guard;
+    imu::encode_frame(sample, wire);
+}
+
+[[gnu::noinline]] void oled_render_step(const imu::AttitudeSample &sample) noexcept {
+    WokwiFpuGuard fpu_guard;
+    imu::render_horizon(g_oled_fb, sample);
+}
+
+[[gnu::noinline]] void diag_convert_step(const imu::AttitudeSample &sample,
+                                         int16_t &pitch_cdeg,
+                                         int16_t &roll_cdeg) noexcept {
+    WokwiFpuGuard fpu_guard;
+    pitch_cdeg = imu::float_deg_to_cdeg(sample.pitch_deg, -9000, 9000);
+    roll_cdeg  = imu::float_deg_to_cdeg(sample.roll_deg, -18000, 18000);
+}
+
 // ============================================================================
 // Task 1: imu_task (100 Hz, Prio 4) — MPU-6050 + ComplementaryFilter + FSM
 // ============================================================================
 void imu_task(void *) {
     wokwi_disable_fpu_auto_stacking();
-    imu::ComplementaryFilter filter;
-    imu::HealthFsm           fsm;
-    uint32_t                 seq = 0U;
-    imu::AttitudeSample      latest{};
+    imu::HealthFsm      fsm;
+    uint32_t            seq = 0U;
+    imu::AttitudeSample latest{};
     latest.state = imu::SystemState::Init;
 
     TickType_t last_wake = xTaskGetTickCount();
@@ -188,11 +221,7 @@ void imu_task(void *) {
                 if (fw::mpu6050_init(i2c0)) {
                     imu::RawImuSample raw{};
                     if (fw::mpu6050_read_raw(i2c0, raw)) {
-                        WokwiFpuGuard fpu_guard;
-                        if (fsm.on_read_ok()) {
-                            filter.reset();
-                        }
-                        filter.update(raw);
+                        imu_filter_step(raw, fsm.on_read_ok(), latest);
                     } else {
                         fsm.on_read_error(t_ms);
                     }
@@ -208,11 +237,7 @@ void imu_task(void *) {
             if (lock.is_locked()) {
                 imu::RawImuSample raw{};
                 if (fw::mpu6050_read_raw(i2c0, raw)) {
-                    WokwiFpuGuard fpu_guard;
-                    if (fsm.on_read_ok()) {
-                        filter.reset();
-                    }
-                    filter.update(raw);
+                    imu_filter_step(raw, fsm.on_read_ok(), latest);
                 } else {
                     fsm.on_read_error(t_ms);
                 }
@@ -223,8 +248,6 @@ void imu_task(void *) {
         }
 
         ++seq;
-        latest.pitch_deg      = filter.pitch_deg();
-        latest.roll_deg       = filter.roll_deg();
         latest.timestamp_ms   = t_ms;
         latest.seq            = seq;
         latest.imu_i2c_errors = fsm.total_errors();
@@ -252,10 +275,7 @@ void telem_task(void *) {
             if (imu::is_sample_stale(now_ms(), sample.timestamp_ms)) {
                 sample.state = imu::SystemState::Fault;
             }
-            {
-                WokwiFpuGuard fpu_guard;
-                imu::encode_frame(sample, wire);
-            }
+            telem_encode_step(sample, wire);
             if (uart_write_timeout(uart1, wire.data(), wire.size(), kUartTxTimeoutUs)) {
                 single_writer_inc(g_telem_frames_sent);
             }
@@ -311,10 +331,7 @@ void oled_task(void *) {
                 }
 
                 // Pure CPU render into static .bss framebuffer OUTSIDE I2C mutex!
-                {
-                    WokwiFpuGuard fpu_guard;
-                    imu::render_horizon(g_oled_fb, sample);
-                }
+                oled_render_step(sample);
 
                 // Flush ONLY changed pages with strict per-page lock/unlock (~3.2 ms/page):
                 // cuts stationary I2C0 load to 0% and eliminates mid-frame tearing on tilt.
@@ -377,11 +394,7 @@ void diag_task(void *) {
         if (xQueuePeek(g_attitude_mailbox, &s, 0U) == pdTRUE) {
             int16_t p_cdeg = 0;
             int16_t r_cdeg = 0;
-            {
-                WokwiFpuGuard fpu_guard;
-                p_cdeg = imu::float_deg_to_cdeg(s.pitch_deg, -9000, 9000);
-                r_cdeg = imu::float_deg_to_cdeg(s.roll_deg, -18000, 18000);
-            }
+            diag_convert_step(s, p_cdeg, r_cdeg);
 
             const char *p_sign = (p_cdeg < 0) ? "-" : "+";
             const char *r_sign = (r_cdeg < 0) ? "-" : "+";
