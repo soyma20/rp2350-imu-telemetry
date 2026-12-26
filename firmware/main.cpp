@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -79,8 +80,9 @@ uint8_t       g_mailbox_storage[sizeof(imu::AttitudeSample)];
 QueueHandle_t g_attitude_mailbox = nullptr;
 
 // Static OLED buffers in .bss (NEVER on task stack)
-imu::HorizonFramebuffer g_oled_fb;
-uint8_t                 g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
+imu::HorizonFramebuffer               g_oled_fb;
+std::array<uint8_t, imu::kOledFbSize> g_oled_prev_raw{};
+uint8_t                               g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
 
 // Race-free atomic diagnostic counters (single-writer each)
 std::atomic<uint16_t> g_oled_i2c_errors{0U};
@@ -269,9 +271,11 @@ void telem_task(void *) {
 // Task 3: oled_task (20 Hz, Prio 2) — Horizon render + per-page I2C flush
 // ============================================================================
 void oled_task(void *) {
-    bool     oled_ready     = false;
-    uint32_t last_oled_init = 0U;
-    bool     attempted_init = false;
+    bool     oled_ready        = false;
+    uint32_t last_oled_init    = 0U;
+    bool     attempted_init    = false;
+    uint8_t  valid_pages_mask  = 0U;  // Bitmask of pages synced to SSD1306 RAM (dirty-page diffing)
+    uint8_t  oled_consec_errs  = 0U;
 
     TickType_t last_wake = xTaskGetTickCount();
 
@@ -287,7 +291,10 @@ void oled_task(void *) {
                 fw::I2cLockGuard lock(g_i2c_mutex, kOledMutexTimeout);
                 if (lock.is_locked()) {
                     oled_ready = fw::ssd1306_init(i2c0);
-                    if (!oled_ready) {
+                    if (oled_ready) {
+                        valid_pages_mask = 0U;  // Force clean full-screen refresh after init
+                        oled_consec_errs = 0U;
+                    } else {
                         sat_inc(g_oled_i2c_errors);
                     }
                 } else {
@@ -309,8 +316,18 @@ void oled_task(void *) {
                     imu::render_horizon(g_oled_fb, sample);
                 }
 
-                // Strict per-page lock/unlock (~3.2 ms/page) so imu_task (10 ms) is never starved
+                // Flush ONLY changed pages with strict per-page lock/unlock (~3.2 ms/page):
+                // cuts stationary I2C0 load to 0% and eliminates mid-frame tearing on tilt.
                 for (size_t page = 0U; page < imu::kOledPages; ++page) {
+                    const uint8_t  page_bit = static_cast<uint8_t>(1U << page);
+                    const uint8_t *cur_ptr  = g_oled_fb.page_ptr(page);
+                    uint8_t       *prev_ptr = &g_oled_prev_raw[page * static_cast<size_t>(imu::kOledWidth)];
+
+                    if (((valid_pages_mask & page_bit) != 0U) &&
+                        (std::memcmp(cur_ptr, prev_ptr, static_cast<size_t>(imu::kOledWidth)) == 0)) {
+                        continue;
+                    }
+
                     fw::I2cLockGuard lock(g_i2c_mutex, kOledMutexTimeout);
                     if (!lock.is_locked()) {
                         sat_inc(g_i2c_mutex_timeouts);
@@ -318,10 +335,23 @@ void oled_task(void *) {
                     }
                     if (!fw::ssd1306_flush_page(i2c0, g_oled_fb, page, g_oled_page_buf)) {
                         sat_inc(g_oled_i2c_errors);
-                        oled_ready     = false;
-                        last_oled_init = t_ms;
+                        // Ensure I2C STOP/recovery before releasing mutex so SSD1306 never stays
+                        // in open DATA mode and renders subsequent MPU-6050 bytes (0x3B) as pixels.
+                        fw::i2c_bus_init(i2c0);
+                        valid_pages_mask &= static_cast<uint8_t>(~page_bit);
+                        if (oled_consec_errs < 255U) {
+                            ++oled_consec_errs;
+                        }
+                        if (oled_consec_errs >= 3U) {
+                            oled_ready       = false;
+                            valid_pages_mask = 0U;
+                            last_oled_init   = t_ms;
+                        }
                         break;
                     }
+                    std::memcpy(prev_ptr, cur_ptr, static_cast<size_t>(imu::kOledWidth));
+                    valid_pages_mask |= page_bit;
+                    oled_consec_errs = 0U;
                 }
             }
         }

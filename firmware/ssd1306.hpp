@@ -49,7 +49,8 @@ inline bool ssd1306_init(i2c_inst_t *i2c) noexcept {
     return ssd1306_write_cmds(i2c, kInitSeq, sizeof(kInitSeq));
 }
 
-// Flush a SINGLE page (128 bytes) so oled_task can lock/unlock I2C mutex per page (~3.2 ms).
+// Flush a SINGLE page (128 bytes) in 4 x 32-byte I2C packets (< 0.8 ms/packet)
+// so no single I2C burst spans multiple RTOS ticks and STOP is emitted cleanly.
 inline bool ssd1306_flush_page(i2c_inst_t *i2c,
                                const imu::HorizonFramebuffer &fb,
                                size_t page,
@@ -63,11 +64,18 @@ inline bool ssd1306_flush_page(i2c_inst_t *i2c,
         return false;
     }
 
-    page_buf[0] = kSsd1306CtrlData;
-    std::memcpy(&page_buf[1], fb.page_ptr(page), static_cast<size_t>(imu::kOledWidth));
-    constexpr size_t total = 1U + static_cast<size_t>(imu::kOledWidth);
-    return i2c_write_timeout_per_char_us(i2c, kSsd1306Addr, page_buf, total, false, kOledCharTimeoutUs) ==
-           static_cast<int>(total);
+    constexpr size_t kChunkLen = 32U;
+    constexpr size_t kTotal    = 1U + kChunkLen;
+    const uint8_t   *src       = fb.page_ptr(page);
+    for (size_t offset = 0U; offset < static_cast<size_t>(imu::kOledWidth); offset += kChunkLen) {
+        page_buf[0] = kSsd1306CtrlData;
+        std::memcpy(&page_buf[1], &src[offset], kChunkLen);
+        if (i2c_write_timeout_per_char_us(i2c, kSsd1306Addr, page_buf, kTotal, false, kOledCharTimeoutUs) !=
+            static_cast<int>(kTotal)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace fw
