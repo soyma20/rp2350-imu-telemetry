@@ -50,5 +50,6 @@ angle = 0.98 * (angle + gyro_dps * dt) + 0.02 * accel_angle
 - **Не читати голий `g_shared_sample` між задачами** → torn read (`pitch` зі старого кадру, `roll` із нового). Використовувати 1-слотовий Mailbox (`xQueueOverwrite` / `xQueuePeek`).
 - **У FreeRTOS м'ютекс і семафор мають спільні функції** `xSemaphoreTake`/`xSemaphoreGive`, але м'ютекс **не можна** тримати на весь рендер + усі 8 сторінок (`~26 мс` задушить `imu_task` 10 мс) і без таймауту (`portMAX_DELAY`).
 - **Ніякого `%f` у `printf`** (`newlib` `_malloc_r` + стек) і **`xTaskDelayUntil`** замість `vTaskDelay`.
+- **MPU-6050 brownout / `SLEEP` freeze (реальне залізо):** короткий контактний збій (< 5 помилок I2C) може перезавантажити MPU-6050 у `PWR_MGMT_1.SLEEP = 1` (читання `0x3B..0x48` повертають `ACK` і всі нулі `0`, через що `ComplementaryFilter` застрягає на останніх кутах зі статусом `[OK]`). Лікування: перевіряємо `PWR_MGMT_1.SLEEP` при виході з `Degraded` або при all-zero семплі, плюс лічильник підряд нульових семплів (`25` тіків) → ескалація у `Fault` і повний `i2c_bus_init()` + `mpu6050_init()`.
 
 

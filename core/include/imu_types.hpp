@@ -42,4 +42,9 @@ constexpr uint32_t kStaleDataTimeoutMs = 100U;
     return static_cast<uint32_t>(now_ms - sample_timestamp_ms) > kStaleDataTimeoutMs;
 }
 
+[[nodiscard]] constexpr bool is_raw_sample_all_zero(const RawImuSample &raw) noexcept {
+    return (raw.ax == 0) && (raw.ay == 0) && (raw.az == 0) &&
+           (raw.gx == 0) && (raw.gy == 0) && (raw.gz == 0);
+}
+
 }  // namespace imu

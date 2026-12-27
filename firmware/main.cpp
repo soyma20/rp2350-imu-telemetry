@@ -86,6 +86,7 @@ std::array<uint8_t, imu::kOledFbSize> g_oled_prev_raw{};
 uint8_t                               g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
 
 // Race-free atomic diagnostic counters (single-writer each)
+std::atomic<uint16_t> g_imu_resets{0U};
 std::atomic<uint16_t> g_oled_i2c_errors{0U};
 std::atomic<uint16_t> g_i2c_mutex_timeouts{0U};
 std::atomic<uint16_t> g_imu_deadline_misses{0U};
@@ -212,16 +213,20 @@ void imu_task(void *) {
         const uint32_t t_ms = now_ms();
 
         if (fsm.should_attempt_recovery(t_ms)) {
-            fsm.mark_recovery_attempt(t_ms);
             fw::I2cLockGuard lock(g_i2c_mutex, kImuMutexTimeout);
             if (lock.is_locked()) {
+                fsm.mark_recovery_attempt(t_ms);
                 if (fsm.state() == imu::SystemState::Fault) {
                     fw::i2c_bus_init(i2c0);
                 }
                 if (fw::mpu6050_init(i2c0)) {
                     imu::RawImuSample raw{};
                     if (fw::mpu6050_read_raw(i2c0, raw)) {
-                        imu_filter_step(raw, fsm.on_read_ok(), latest);
+                        const bool all_zero     = imu::is_raw_sample_all_zero(raw);
+                        const bool reset_filter = fsm.on_read_ok(all_zero, t_ms);
+                        if (fsm.state() == imu::SystemState::Ok) {
+                            imu_filter_step(raw, reset_filter, latest);
+                        }
                     } else {
                         fsm.on_read_error(t_ms);
                     }
@@ -237,7 +242,27 @@ void imu_task(void *) {
             if (lock.is_locked()) {
                 imu::RawImuSample raw{};
                 if (fw::mpu6050_read_raw(i2c0, raw)) {
-                    imu_filter_step(raw, fsm.on_read_ok(), latest);
+                    const bool all_zero         = imu::is_raw_sample_all_zero(raw);
+                    const bool need_awake_check = (fsm.state() == imu::SystemState::Degraded) || all_zero;
+                    bool       sensor_ok        = true;
+
+                    if (need_awake_check) {
+                        const fw::MpuAwakeStatus awake = fw::mpu6050_check_awake(i2c0);
+                        if (awake == fw::MpuAwakeStatus::I2cError) {
+                            fsm.on_read_error(t_ms);
+                            sensor_ok = false;
+                        } else if (awake == fw::MpuAwakeStatus::Asleep) {
+                            fsm.on_sensor_reset(t_ms);
+                            sensor_ok = false;
+                        }
+                    }
+
+                    if (sensor_ok) {
+                        const bool reset_filter = fsm.on_read_ok(all_zero, t_ms);
+                        if (fsm.state() == imu::SystemState::Ok) {
+                            imu_filter_step(raw, reset_filter, latest);
+                        }
+                    }
                 } else {
                     fsm.on_read_error(t_ms);
                 }
@@ -247,6 +272,7 @@ void imu_task(void *) {
             }
         }
 
+        g_imu_resets.store(fsm.sensor_resets(), std::memory_order_relaxed);
         ++seq;
         latest.timestamp_ms   = t_ms;
         latest.seq            = seq;
@@ -407,13 +433,14 @@ void diag_task(void *) {
             const unsigned long hw_diag  = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_diag_handle));
 
             std::printf(
-                "[%s] P=%s%d.%02d R=%s%d.%02d | seq=%lu tx=%lu | err(imu=%u oled=%u mtx=%u miss=%u) | stk(w):%lu/%lu/%lu/%lu\n",
+                "[%s] P=%s%d.%02d R=%s%d.%02d | seq=%lu tx=%lu | err(imu=%u rst=%u oled=%u mtx=%u miss=%u) | stk(w):%lu/%lu/%lu/%lu\n",
                 state_name(s.state),
                 p_sign, p_abs / 100, p_abs % 100,
                 r_sign, r_abs / 100, r_abs % 100,
                 static_cast<unsigned long>(s.seq),
                 static_cast<unsigned long>(g_telem_frames_sent.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(s.imu_i2c_errors),
+                static_cast<unsigned>(g_imu_resets.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_oled_i2c_errors.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_i2c_mutex_timeouts.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_imu_deadline_misses.load(std::memory_order_relaxed)),

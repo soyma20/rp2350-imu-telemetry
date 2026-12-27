@@ -170,6 +170,63 @@ void test_health_fsm_transitions_and_rollover() {
     std::printf("[PASS] test_health_fsm_transitions_and_rollover\n");
 }
 
+void test_health_fsm_brownout_and_stuck_zero() {
+    // 1. All-zero raw sample predicate
+    assert(imu::is_raw_sample_all_zero(imu::RawImuSample{0, 0, 0, 0, 0, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{1, 0, 0, 0, 0, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{0, 1, 0, 0, 0, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{0, 0, 1, 0, 0, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{0, 0, 0, 1, 0, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{0, 0, 0, 0, 1, 0}));
+    assert(!imu::is_raw_sample_all_zero(imu::RawImuSample{0, 0, 0, 0, 0, 1}));
+
+    // 2. Reproduce exact bench bug: 3 I2C errors -> Degraded, then brownout/SLEEP detected
+    imu::HealthFsm fsm;
+    assert(fsm.on_read_ok(false, 0U));
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        fsm.on_read_error(100U + (i * 10U));
+    }
+    assert(fsm.state() == imu::SystemState::Degraded);
+
+    fsm.on_sensor_reset(130U);
+    assert(fsm.state() == imu::SystemState::Fault);
+    assert(fsm.sensor_resets() == 1U);
+    assert(fsm.total_errors() == 4U);
+    assert(!fsm.should_attempt_recovery(130U + 499U));
+    assert(fsm.should_attempt_recovery(130U + 500U));
+
+    // 3. Recovery from Fault with initial 2 settling all-zero reads followed by valid data
+    fsm.mark_recovery_attempt(630U);
+    assert(fsm.on_read_ok(true, 630U));
+    assert(fsm.state() == imu::SystemState::Ok);
+    assert(fsm.consecutive_zero_samples() == 1U);
+    assert(!fsm.on_read_ok(true, 640U));
+    assert(fsm.consecutive_zero_samples() == 2U);
+    assert(!fsm.on_read_ok(false, 650U));
+    assert(fsm.consecutive_zero_samples() == 0U);
+    assert(fsm.sensor_resets() == 1U);
+
+    // 4. Sustained all-zero streak (25 reads) from Ok -> Fault
+    for (uint32_t i = 0U; i < 24U; ++i) {
+        assert(!fsm.on_read_ok(true, 1000U + (i * 10U)));
+        assert(fsm.state() == imu::SystemState::Ok);
+        assert(fsm.consecutive_zero_samples() == static_cast<uint8_t>(i + 1U));
+    }
+    assert(!fsm.on_read_ok(true, 1240U));
+    assert(fsm.state() == imu::SystemState::Fault);
+    assert(fsm.consecutive_zero_samples() == 0U);
+    assert(fsm.sensor_resets() == 2U);
+    assert(fsm.total_errors() == 5U);
+    assert(!fsm.should_attempt_recovery(1240U + 499U));
+    assert(fsm.should_attempt_recovery(1240U + 500U));
+
+    // Next recovery must return true to re-seed filter
+    assert(fsm.on_read_ok(false, 1740U));
+    assert(fsm.state() == imu::SystemState::Ok);
+
+    std::printf("[PASS] test_health_fsm_brownout_and_stuck_zero\n");
+}
+
 }  // namespace
 
 int main() {
@@ -178,6 +235,7 @@ int main() {
     test_filter_roll_wrap_180();
     test_filter_int16_extremes_and_shock_gating();
     test_health_fsm_transitions_and_rollover();
+    test_health_fsm_brownout_and_stuck_zero();
     std::printf("\nALL STEP 1 CORE TESTS PASSED!\n");
     return 0;
 }

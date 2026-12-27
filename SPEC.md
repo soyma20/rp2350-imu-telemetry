@@ -27,6 +27,7 @@
 - **Axes (MPU-6050 silkscreen, right-handed):** `+X` forward, `+Y` left/right per board silkscreen, `+Z` up (`+1g` when flat on desk).
 - **Explicit MPU-6050 Init Registers:**
   - `PWR_MGMT_1 (0x6B) = 0x01` (wake from sleep, X-axis gyro PLL clock source)
+  - `PWR_MGMT_2 (0x6C) = 0x00` (all 6 accel/gyro axes active)
   - `CONFIG (0x1A) = 0x03` (DLPF ~42 Hz hardware low-pass anti-aliasing filter for 100 Hz sampling)
   - `SMPLRT_DIV (0x19) = 0x09` (1 kHz / (1 + 9) = 100 Hz internal sample rate)
   - `GYRO_CONFIG (0x1B) = 0x00` (`±250 °/s`, `131.0f LSB/(°/s)`)
@@ -95,8 +96,9 @@ struct AttitudeSample {
 ### 2.3 Health FSM (`core/include/health_fsm.hpp`)
 - `Init → Ok`: on first valid IMU init + read.
 - `Ok → Degraded`: on 1st consecutive IMU I2C error (holds last valid attitude for brief EMI glitches).
-- `Degraded → Ok`: immediately on next successful I2C read (resets consecutive error counter).
-- `Degraded → Fault`: on `kFaultThreshold` (**5** consecutive IMU I2C errors = 50 ms at 100 Hz); records `last_retry_ms = now_ms` immediately.
+- `Degraded → Ok`: immediately on next successful I2C read **after verifying `PWR_MGMT_1.SLEEP == 0`** (resets consecutive error counter).
+- `Degraded → Fault`: on `kFaultThreshold` (**5** consecutive IMU I2C errors = 50 ms at 100 Hz) **or** if `PWR_MGMT_1.SLEEP == 1` (brownout reset); records `last_retry_ms = now_ms` immediately.
+- `Ok → Fault` (brownout / stuck-zero guard): if an all-zero raw sample (`ax..gz == 0`) triggers `PWR_MGMT_1.SLEEP == 1` or persists for **25** consecutive reads (250 ms at 100 Hz), escalates to `Fault` (`on_sensor_reset`) so `imu_task` re-initializes I2C0 and MPU-6050.
 - `Fault → Ok`: attempts I2C bus recovery + `mpu6050_init()` every **500 ms** using wrap-safe check `(uint32_t)(now_ms - last_retry_ms) >= 500U` (with explicit `has_attempted_init` for `t < 500 ms` boot edge). On recovery, resets `ComplementaryFilter` and transitions to `Ok`.
 - **Safety Invariant:** In `Fault` (or if `oled_task`/`telem_task` sees stale data `(uint32_t)(now_ms - sample.timestamp_ms) > 100U`), stale angles are **never** presented as valid (`OLED` renders `"IMU FAULT"`, UART frame sets fault flag).
 
