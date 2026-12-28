@@ -1,6 +1,7 @@
 # Build outputs
 build/
 build_host/
+compile_commands.json
 *.o
 *.a
 *.elf

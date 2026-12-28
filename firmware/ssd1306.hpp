@@ -11,9 +11,11 @@
 
 namespace fw {
 
-constexpr uint8_t kSsd1306Addr     = 0x3CU;
-constexpr uint8_t kSsd1306CtrlCmd  = 0x00U;
-constexpr uint8_t kSsd1306CtrlData = 0x40U;
+constexpr uint8_t kSsd1306Addr         = 0x3CU;
+constexpr uint8_t kSsd1306CtrlCmd      = 0x00U;
+constexpr uint8_t kSsd1306CtrlData     = 0x40U;
+constexpr size_t  kSsd1306ChunkLen     = 32U;
+constexpr size_t  kSsd1306ChunkBufSize = 1U + kSsd1306ChunkLen;  // 33 B (1 ctrl + 32 data)
 
 inline bool ssd1306_write_cmds(i2c_inst_t *i2c, const uint8_t *cmds, size_t count) noexcept {
     if (count > 32U) {
@@ -54,7 +56,7 @@ inline bool ssd1306_init(i2c_inst_t *i2c) noexcept {
 inline bool ssd1306_flush_page(i2c_inst_t *i2c,
                                const imu::HorizonFramebuffer &fb,
                                size_t page,
-                               uint8_t (&page_buf)[1U + static_cast<size_t>(imu::kOledWidth)]) noexcept {
+                               uint8_t (&chunk_buf)[kSsd1306ChunkBufSize]) noexcept {
     const uint8_t page_cmds[3] = {
         static_cast<uint8_t>(0xB0U | (page & 0x07U)),
         0x00U,
@@ -64,14 +66,13 @@ inline bool ssd1306_flush_page(i2c_inst_t *i2c,
         return false;
     }
 
-    constexpr size_t kChunkLen = 32U;
-    constexpr size_t kTotal    = 1U + kChunkLen;
-    const uint8_t   *src       = fb.page_ptr(page);
-    for (size_t offset = 0U; offset < static_cast<size_t>(imu::kOledWidth); offset += kChunkLen) {
-        page_buf[0] = kSsd1306CtrlData;
-        std::memcpy(&page_buf[1], &src[offset], kChunkLen);
-        if (i2c_write_timeout_per_char_us(i2c, kSsd1306Addr, page_buf, kTotal, false, kOledCharTimeoutUs) !=
-            static_cast<int>(kTotal)) {
+    const uint8_t *src = fb.page_ptr(page);
+    for (size_t offset = 0U; offset < static_cast<size_t>(imu::kOledWidth); offset += kSsd1306ChunkLen) {
+        chunk_buf[0] = kSsd1306CtrlData;
+        std::memcpy(&chunk_buf[1], &src[offset], kSsd1306ChunkLen);
+        if (i2c_write_timeout_per_char_us(
+                i2c, kSsd1306Addr, chunk_buf, kSsd1306ChunkBufSize, false, kOledCharTimeoutUs) !=
+            static_cast<int>(kSsd1306ChunkBufSize)) {
             return false;
         }
     }

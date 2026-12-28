@@ -2,19 +2,21 @@ cmake_minimum_required(VERSION 3.13)
 
 set(PICO_BOARD pico2 CACHE STRING "Board type")
 
-if(NOT DEFINED PICO_SDK_PATH)
+if(NOT DEFINED PICO_SDK_PATH OR "${PICO_SDK_PATH}" STREQUAL "")
     if(DEFINED ENV{PICO_SDK_PATH} AND NOT "$ENV{PICO_SDK_PATH}" STREQUAL "")
-        set(PICO_SDK_PATH "$ENV{PICO_SDK_PATH}" CACHE PATH "Path to Pico SDK")
+        set(PICO_SDK_PATH "$ENV{PICO_SDK_PATH}" CACHE PATH "Path to Pico SDK" FORCE)
     else()
-        set(PICO_SDK_PATH "/Users/yaro/pico/pico-sdk" CACHE PATH "Path to Pico SDK")
+        message(FATAL_ERROR
+            "PICO_SDK_PATH is not set. Pass -DPICO_SDK_PATH=/path/to/pico-sdk or export PICO_SDK_PATH.")
     endif()
 endif()
 
-if(NOT DEFINED FREERTOS_KERNEL_PATH)
+if(NOT DEFINED FREERTOS_KERNEL_PATH OR "${FREERTOS_KERNEL_PATH}" STREQUAL "")
     if(DEFINED ENV{FREERTOS_KERNEL_PATH} AND NOT "$ENV{FREERTOS_KERNEL_PATH}" STREQUAL "")
-        set(FREERTOS_KERNEL_PATH "$ENV{FREERTOS_KERNEL_PATH}" CACHE PATH "Path to FreeRTOS-Kernel")
+        set(FREERTOS_KERNEL_PATH "$ENV{FREERTOS_KERNEL_PATH}" CACHE PATH "Path to FreeRTOS-Kernel" FORCE)
     else()
-        set(FREERTOS_KERNEL_PATH "/Users/yaro/pico/FreeRTOS-Kernel" CACHE PATH "Path to FreeRTOS-Kernel")
+        message(FATAL_ERROR
+            "FREERTOS_KERNEL_PATH is not set. Pass -DFREERTOS_KERNEL_PATH=/path/to/FreeRTOS-Kernel or export FREERTOS_KERNEL_PATH.")
     endif()
 endif()
 
@@ -38,6 +40,10 @@ add_executable(imu_telemetry
 target_include_directories(imu_telemetry PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/firmware"
     "${CMAKE_CURRENT_LIST_DIR}/core/include"
+)
+
+target_compile_definitions(imu_telemetry PRIVATE
+    PICO_PRINTF_SUPPORT_FLOAT=0
 )
 
 set_source_files_properties(
@@ -69,6 +75,7 @@ target_include_directories(imu_telemetry_wokwi PRIVATE
 
 target_compile_definitions(imu_telemetry_wokwi PRIVATE
     WOKWI_SIM=1
+    PICO_PRINTF_SUPPORT_FLOAT=0
 )
 
 target_link_libraries(imu_telemetry_wokwi PRIVATE
@@ -89,6 +96,10 @@ add_executable(rx_receiver
 
 target_include_directories(rx_receiver PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/core/include"
+)
+
+target_compile_definitions(rx_receiver PRIVATE
+    PICO_PRINTF_SUPPORT_FLOAT=0
 )
 
 set_source_files_properties(

@@ -52,13 +52,12 @@
 #define INCLUDE_uxTaskGetStackHighWaterMark     1
 #define INCLUDE_xTimerPendFunctionCall          1
 
-#include <stdio.h>
-#define configASSERT(x)                                                        \
-    do {                                                                       \
-        if (!(x)) {                                                            \
-            printf("FreeRTOS ASSERT FAILED: %s:%d\n", __FILE__, __LINE__);     \
-            for (;;) {}                                                        \
-        }                                                                      \
+#define configASSERT(x)                \
+    do {                               \
+        if (!(x)) {                    \
+            portDISABLE_INTERRUPTS();  \
+            for (;;) {}                \
+        }                              \
     } while (0)
 
 #endif /* FREERTOS_CONFIG_H */

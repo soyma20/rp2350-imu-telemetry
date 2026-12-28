@@ -150,6 +150,31 @@ void test_horizon_renderer_level_tilted_and_fault() {
     std::printf("[PASS] test_horizon_renderer_level_tilted_and_fault\n");
 }
 
+void test_horizon_renderer_non_finite_guard() {
+    imu::HorizonFramebuffer fb_fault;
+    imu::AttitudeSample     fault_ref{};
+    fault_ref.state = imu::SystemState::Fault;
+    imu::render_horizon(fb_fault, fault_ref);
+
+    imu::HorizonFramebuffer fb;
+    const float             nan_val = std::numeric_limits<float>::quiet_NaN();
+    const float             inf_val = std::numeric_limits<float>::infinity();
+
+    const imu::AttitudeSample cases[] = {
+        {nan_val, 0.0f, 100U, 1U, 0U, imu::SystemState::Ok},
+        {0.0f, nan_val, 100U, 2U, 0U, imu::SystemState::Ok},
+        {inf_val, 0.0f, 100U, 3U, 0U, imu::SystemState::Ok},
+        {0.0f, -inf_val, 100U, 4U, 0U, imu::SystemState::Degraded},
+    };
+
+    for (const auto &sample : cases) {
+        imu::render_horizon(fb, sample);
+        assert(fb.raw() == fb_fault.raw());
+    }
+
+    std::printf("[PASS] test_horizon_renderer_non_finite_guard\n");
+}
+
 }  // namespace
 
 int main() {
@@ -157,6 +182,7 @@ int main() {
     test_protocol_roundtrip_and_clamping();
     test_protocol_sliding_resync_false_sync_inside_payload();
     test_horizon_renderer_level_tilted_and_fault();
+    test_horizon_renderer_non_finite_guard();
     std::printf("\nALL STEP 2 CORE TESTS PASSED!\n");
     return 0;
 }

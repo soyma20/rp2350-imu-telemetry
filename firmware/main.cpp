@@ -38,6 +38,7 @@ constexpr uint32_t kTelemPeriodMs     = 20U;      // 50 Hz
 constexpr uint32_t kOledPeriodMs      = 50U;      // 20 Hz
 constexpr uint32_t kDiagPeriodMs      = 1000U;    // 1 Hz
 constexpr uint32_t kOledRetryBackoffMs = 1000U;
+constexpr uint8_t  kGyroCalibSamples   = 50U;      // ~0.5 s stationary calibration at 100 Hz
 
 constexpr TickType_t kImuMutexTimeout  = pdMS_TO_TICKS(7U);
 constexpr TickType_t kOledMutexTimeout = pdMS_TO_TICKS(15U);
@@ -83,12 +84,13 @@ QueueHandle_t g_attitude_mailbox = nullptr;
 imu::ComplementaryFilter              g_imu_filter;
 imu::HorizonFramebuffer               g_oled_fb;
 std::array<uint8_t, imu::kOledFbSize> g_oled_prev_raw{};
-uint8_t                               g_oled_page_buf[1U + static_cast<size_t>(imu::kOledWidth)];
+uint8_t                               g_oled_page_buf[fw::kSsd1306ChunkBufSize];
 
-// Race-free atomic diagnostic counters (single-writer each)
+// Race-free atomic diagnostic counters (strict single-writer each)
 std::atomic<uint16_t> g_imu_resets{0U};
 std::atomic<uint16_t> g_oled_i2c_errors{0U};
-std::atomic<uint16_t> g_i2c_mutex_timeouts{0U};
+std::atomic<uint16_t> g_imu_mutex_timeouts{0U};   // Single-writer: imu_task
+std::atomic<uint16_t> g_oled_mutex_timeouts{0U};  // Single-writer: oled_task
 std::atomic<uint16_t> g_imu_deadline_misses{0U};
 std::atomic<uint32_t> g_telem_frames_sent{0U};
 
@@ -166,6 +168,18 @@ const char *state_name(imu::SystemState s) noexcept {
 
 // Isolated noinline FPU helpers: ensures task main loops keep ZERO live FPU registers
 // across FreeRTOS blocking/yield calls (critical for WOKWI_SIM where FPCCR=0).
+[[gnu::noinline]] void imu_apply_gyro_bias(int32_t sum_gx,
+                                           int32_t sum_gy,
+                                           int32_t sum_gz,
+                                           uint8_t count) noexcept {
+    WokwiFpuGuard fpu_guard;
+    const float denom = static_cast<float>(count) * imu::kGyroLsbPerDps;
+    g_imu_filter.set_gyro_bias(
+        static_cast<float>(sum_gx) / denom,
+        static_cast<float>(sum_gy) / denom,
+        static_cast<float>(sum_gz) / denom);
+}
+
 [[gnu::noinline]] void imu_filter_step(const imu::RawImuSample &raw,
                                        bool reset_first,
                                        imu::AttitudeSample &out) noexcept {
@@ -203,9 +217,38 @@ const char *state_name(imu::SystemState s) noexcept {
 void imu_task(void *) {
     wokwi_disable_fpu_auto_stacking();
     imu::HealthFsm      fsm;
-    uint32_t            seq = 0U;
+    uint32_t            seq           = 0U;
+    uint32_t            last_valid_ms = now_ms();
+    bool                gyro_calibrated = false;
+    uint8_t             calib_count     = 0U;
+    int32_t             calib_gx_sum    = 0;
+    int32_t             calib_gy_sum    = 0;
+    int32_t             calib_gz_sum    = 0;
     imu::AttitudeSample latest{};
-    latest.state = imu::SystemState::Init;
+    latest.state        = imu::SystemState::Init;
+    latest.timestamp_ms = last_valid_ms;
+
+    auto process_valid_read = [&](const imu::RawImuSample &raw, bool all_zero, uint32_t t_ms) noexcept {
+        const bool reset_filter = fsm.on_read_ok(all_zero, t_ms);
+        if (fsm.state() == imu::SystemState::Ok) {
+            last_valid_ms = t_ms;
+            if (!gyro_calibrated) {
+                if (!all_zero) {
+                    calib_gx_sum += static_cast<int32_t>(raw.gx);
+                    calib_gy_sum += static_cast<int32_t>(raw.gy);
+                    calib_gz_sum += static_cast<int32_t>(raw.gz);
+                    ++calib_count;
+                    if (calib_count >= kGyroCalibSamples) {
+                        imu_apply_gyro_bias(calib_gx_sum, calib_gy_sum, calib_gz_sum, calib_count);
+                        gyro_calibrated = true;
+                        imu_filter_step(raw, true, latest);
+                    }
+                }
+            } else {
+                imu_filter_step(raw, reset_filter, latest);
+            }
+        }
+    };
 
     TickType_t last_wake = xTaskGetTickCount();
 
@@ -222,11 +265,8 @@ void imu_task(void *) {
                 if (fw::mpu6050_init(i2c0)) {
                     imu::RawImuSample raw{};
                     if (fw::mpu6050_read_raw(i2c0, raw)) {
-                        const bool all_zero     = imu::is_raw_sample_all_zero(raw);
-                        const bool reset_filter = fsm.on_read_ok(all_zero, t_ms);
-                        if (fsm.state() == imu::SystemState::Ok) {
-                            imu_filter_step(raw, reset_filter, latest);
-                        }
+                        const bool all_zero = imu::is_raw_sample_all_zero(raw);
+                        process_valid_read(raw, all_zero, t_ms);
                     } else {
                         fsm.on_read_error(t_ms);
                     }
@@ -234,7 +274,7 @@ void imu_task(void *) {
                     fsm.on_read_error(t_ms);
                 }
             } else {
-                sat_inc(g_i2c_mutex_timeouts);
+                sat_inc(g_imu_mutex_timeouts);
             }
         } else if ((fsm.state() == imu::SystemState::Ok) ||
                    (fsm.state() == imu::SystemState::Degraded)) {
@@ -258,26 +298,33 @@ void imu_task(void *) {
                     }
 
                     if (sensor_ok) {
-                        const bool reset_filter = fsm.on_read_ok(all_zero, t_ms);
-                        if (fsm.state() == imu::SystemState::Ok) {
-                            imu_filter_step(raw, reset_filter, latest);
-                        }
+                        process_valid_read(raw, all_zero, t_ms);
                     }
                 } else {
                     fsm.on_read_error(t_ms);
                 }
             } else {
-                // Bus contention is tracked separately; do NOT fault MPU-6050 for OLED stall
-                sat_inc(g_i2c_mutex_timeouts);
+                // Bus contention is tracked separately; do NOT fault MPU-6050 for OLED stall,
+                // and do NOT refresh last_valid_ms so >100 ms starvation still triggers staleness Fault.
+                sat_inc(g_imu_mutex_timeouts);
             }
+        }
+
+        if (!gyro_calibrated && (fsm.state() == imu::SystemState::Fault)) {
+            calib_count  = 0U;
+            calib_gx_sum = 0;
+            calib_gy_sum = 0;
+            calib_gz_sum = 0;
         }
 
         g_imu_resets.store(fsm.sensor_resets(), std::memory_order_relaxed);
         ++seq;
-        latest.timestamp_ms   = t_ms;
+        latest.timestamp_ms   = last_valid_ms;
         latest.seq            = seq;
         latest.imu_i2c_errors = fsm.total_errors();
-        latest.state          = fsm.state();
+        latest.state          = (!gyro_calibrated && (fsm.state() == imu::SystemState::Ok))
+                                    ? imu::SystemState::Init
+                                    : fsm.state();
 
         xQueueOverwrite(g_attitude_mailbox, &latest);
 
@@ -344,7 +391,7 @@ void oled_task(void *) {
                         sat_inc(g_oled_i2c_errors);
                     }
                 } else {
-                    sat_inc(g_i2c_mutex_timeouts);
+                    sat_inc(g_oled_mutex_timeouts);
                 }
             }
         }
@@ -373,7 +420,7 @@ void oled_task(void *) {
 
                     fw::I2cLockGuard lock(g_i2c_mutex, kOledMutexTimeout);
                     if (!lock.is_locked()) {
-                        sat_inc(g_i2c_mutex_timeouts);
+                        sat_inc(g_oled_mutex_timeouts);
                         break;
                     }
                     if (!fw::ssd1306_flush_page(i2c0, g_oled_fb, page, g_oled_page_buf)) {
@@ -418,6 +465,10 @@ void diag_task(void *) {
 
         imu::AttitudeSample s{};
         if (xQueuePeek(g_attitude_mailbox, &s, 0U) == pdTRUE) {
+            if (imu::is_sample_stale(now_ms(), s.timestamp_ms)) {
+                s.state = imu::SystemState::Fault;
+            }
+
             int16_t p_cdeg = 0;
             int16_t r_cdeg = 0;
             diag_convert_step(s, p_cdeg, r_cdeg);
@@ -433,7 +484,7 @@ void diag_task(void *) {
             const unsigned long hw_diag  = static_cast<unsigned long>(uxTaskGetStackHighWaterMark(g_diag_handle));
 
             std::printf(
-                "[%s] P=%s%d.%02d R=%s%d.%02d | seq=%lu tx=%lu | err(imu=%u rst=%u oled=%u mtx=%u miss=%u) | stk(w):%lu/%lu/%lu/%lu\n",
+                "[%s] P=%s%d.%02d R=%s%d.%02d | seq=%lu tx=%lu | err(imu=%u rst=%u oled=%u mtx=%u/%u miss=%u) | stk(w):%lu/%lu/%lu/%lu\n",
                 state_name(s.state),
                 p_sign, p_abs / 100, p_abs % 100,
                 r_sign, r_abs / 100, r_abs % 100,
@@ -442,7 +493,8 @@ void diag_task(void *) {
                 static_cast<unsigned>(s.imu_i2c_errors),
                 static_cast<unsigned>(g_imu_resets.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_oled_i2c_errors.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(g_i2c_mutex_timeouts.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_imu_mutex_timeouts.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(g_oled_mutex_timeouts.load(std::memory_order_relaxed)),
                 static_cast<unsigned>(g_imu_deadline_misses.load(std::memory_order_relaxed)),
                 hw_imu, hw_telem, hw_oled, hw_diag);
         }

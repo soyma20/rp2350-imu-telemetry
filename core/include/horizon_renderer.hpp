@@ -171,13 +171,17 @@ inline void render_horizon(HorizonFramebuffer &fb, const AttitudeSample &sample)
     fb.clear();
     detail::draw_border(fb);
 
-    // Safety invariant: NEVER draw horizon lines on Fault or Init!
+    // Safety invariant: NEVER draw horizon lines on Fault, Init, or non-finite angles!
     if (sample.state == SystemState::Fault) {
         detail::draw_text(fb, 10, 24, "IMU FAULT", 2);
         return;
     }
     if (sample.state == SystemState::Init) {
         detail::draw_text(fb, 40, 24, "INIT", 2);
+        return;
+    }
+    if (!std::isfinite(sample.pitch_deg) || !std::isfinite(sample.roll_deg)) {
+        detail::draw_text(fb, 10, 24, "IMU FAULT", 2);
         return;
     }
 
